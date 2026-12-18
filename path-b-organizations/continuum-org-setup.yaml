@@ -1,0 +1,344 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Continuum organization setup, deployed in the management account: an org-readable artifact bucket, the continuum-baseline StackSet
+  (auto-deploys to target OUs and Regions), the guardrail SCP, and Security Hub delegated administration.
+  For more than one Region, deploy it once more in each other Region with DeployBaseline=false and
+  CreateGuardrailScp=false, which creates only that Region's artifact bucket (and, optionally, its Security Hub delegation).
+  Prerequisite (one-time CLI): aws cloudformation activate-organizations-access
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: continuum
+    AllowedPattern: "[a-z][a-z0-9-]{2,20}"
+    Description: Prefix for the bucket, StackSet and SCP names.
+  OrganizationId:
+    Type: String
+    AllowedPattern: "o-[a-z0-9]{10,32}"
+  CentralSecurityAccountId:
+    Type: String
+    AllowedPattern: "[0-9]{12}"
+    Description: >
+      The security account: the Security Hub delegated administrator, and the account that
+      ContinuumCentralRead-<region> trusts (CreateCentralReadRole=true).
+  BaselineTargetOuIds:
+    Type: CommaDelimitedList
+    Description: OUs that receive the baseline (app OUs and the security account's OU).
+  Regions:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Regions that receive the baseline, for example us-east-1,us-west-2. Leave empty for this Region only.
+      Each Region needs its own artifact bucket (deploy this template there first, with DeployBaseline=false and
+      CreateGuardrailScp=false). The guardrail SCP names each Region's roles, so it fits up to 12 Regions with 3 roles in ProviderInvokerRoleArns.
+  GuardrailOuIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: App OUs to attach the guardrail SCP to. Leave empty to create the SCP unattached.
+  ProviderInvokerRoleArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional. Roles that CloudFormation uses as the stack's credentials for app stacks: CloudFormation
+      service roles (--role-arn) and Service Catalog launch roles, for example
+      arn:aws:iam::*:role/app-pipeline-cfn. The SCP lets these, and StackSets, invoke the provider Lambda
+      without going through CloudFormation, so list only deployment roles.
+  DeployBaseline:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      false on the first deploy (creates the bucket). Upload the Lambda zips to every Region's bucket and
+      continuum-baseline.yaml to this one, then redeploy with true.
+  ProviderKey:
+    Type: String
+    Default: continuum-provider.zip
+    Description: >
+      S3 key of the provider zip, the same in every Region's bucket. Upload each build under a new key:
+      version IDs differ between buckets, so a new key is what tells CloudFormation the code changed.
+  ExporterKey:
+    Type: String
+    Default: continuum-exporter.zip
+    Description: S3 key of the exporter zip. Use a new key for each build, as for ProviderKey.
+  BaselineTemplateKey:
+    Type: String
+    Default: continuum-baseline.yaml
+  BaselineTemplateVersion:
+    Type: String
+    Default: ""
+    Description: >
+      Optional. S3 version ID of continuum-baseline.yaml. Pass a new one after re-uploading the template,
+      or the StackSet keeps the old template.
+  CreateGuardrailScp:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+  CreateCentralReadRole:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Optional. Also deploy ContinuumCentralRead-<region> (direct API reads from the central account) to every
+      account. Security Hub is the central view; enable this only if you need direct API access.
+  CreateCollector:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Also create a Continuum collector in every baseline account (see continuum-baseline.yaml). An account
+      that already has one keeps using it.
+  GitLabOidcIssuerUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "(https://[a-z0-9.-]+(/[A-Za-z0-9._~-]+)*)?"
+    ConstraintDescription: must be https://<host>[/<path>], with a lowercase host and no trailing slash (the GitLab instance URL)
+    Description: >
+      Optional. GitLab instance URL (for example https://gitlab.com) whose CI jobs may call Continuum. The
+      baseline creates an IAM OIDC provider for it in every account, or uses the one the account already has,
+      and app stacks then create CI roles (CiProjectPath). See continuum-baseline.yaml.
+  GitLabOidcAudience:
+    Type: String
+    Default: sts.amazonaws.com
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9:/._-]{0,254}"
+    Description: >
+      The aud that CI jobs request in their id_tokens, and that CI roles require. An existing provider for the
+      URL must already list it: the stack fails rather than change a provider it didn't create.
+  GitLabOidcThumbprints:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. See continuum-baseline.yaml.
+  DelegateSecurityHub:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: Make the central account the Security Hub delegated administrator.
+
+Conditions:
+  BaselineOn: !Equals [!Ref DeployBaseline, "true"]
+  ScpOn: !Equals [!Ref CreateGuardrailScp, "true"]
+  AttachScp: !And [!Condition ScpOn, !Not [!Equals [!Join ["", !Ref GuardrailOuIds], ""]]]
+  SecurityHubOn: !Equals [!Ref DelegateSecurityHub, "true"]
+  CentralReadOn: !Equals [!Ref CreateCentralReadRole, "true"]
+  HasTemplateVersion: !Not [!Equals [!Ref BaselineTemplateVersion, ""]]
+  HasRegions: !Not [!Equals [!Join ["", !Ref Regions], ""]]
+  HasInvokerRoles: !Not [!Equals [!Join ["", !Ref ProviderInvokerRoleArns], ""]]
+
+Resources:
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${NamePrefix}-org-artifacts-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OrgReadArtifacts
+            Effect: Allow
+            Principal: "*"
+            Action: [s3:GetObject, s3:GetObjectVersion]
+            Resource: !Sub ${ArtifactBucket.Arn}/*
+            Condition:
+              StringEquals: { aws:PrincipalOrgID: !Ref OrganizationId }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ArtifactBucket.Arn, !Sub "${ArtifactBucket.Arn}/*"]
+            Condition:
+              Bool: { aws:SecureTransport: "false" }
+
+  BaselineStackSet:
+    Type: AWS::CloudFormation::StackSet
+    Condition: BaselineOn
+    DependsOn: ArtifactBucketPolicy
+    Properties:
+      StackSetName: !Sub ${NamePrefix}-baseline
+      Description: Continuum provider, central read role, code bucket and Security Hub exporter
+      PermissionModel: SERVICE_MANAGED
+      AutoDeployment:
+        Enabled: true
+        RetainStacksOnAccountRemoval: false
+      Capabilities: [CAPABILITY_NAMED_IAM]
+      TemplateURL: !If
+        - HasTemplateVersion
+        - !Sub https://${ArtifactBucket.RegionalDomainName}/${BaselineTemplateKey}?versionId=${BaselineTemplateVersion}
+        - !Sub https://${ArtifactBucket.RegionalDomainName}/${BaselineTemplateKey}
+      OperationPreferences:
+        FailureToleranceCount: 0
+        MaxConcurrentCount: 5
+        RegionOrder: !If [HasRegions, !Ref Regions, !Ref AWS::NoValue]   # the first Region creates (owns) the OIDC provider
+      Parameters:
+        # Each Region's instance reads <prefix>-<region>, the bucket this template creates in that Region.
+        - { ParameterKey: ArtifactBucketPrefix, ParameterValue: !Sub "${NamePrefix}-org-artifacts-${AWS::AccountId}" }
+        - { ParameterKey: ProviderKey, ParameterValue: !Ref ProviderKey }
+        - { ParameterKey: ExporterKey, ParameterValue: !Ref ExporterKey }
+        - { ParameterKey: CreateCollector, ParameterValue: !Ref CreateCollector }
+        - { ParameterKey: GitLabOidcIssuerUrl, ParameterValue: !Ref GitLabOidcIssuerUrl }
+        - { ParameterKey: GitLabOidcAudience, ParameterValue: !Ref GitLabOidcAudience }
+        - { ParameterKey: GitLabOidcThumbprints, ParameterValue: !Join [",", !Ref GitLabOidcThumbprints] }
+        - { ParameterKey: CentralSecurityAccountId, ParameterValue: !If [CentralReadOn, !Ref CentralSecurityAccountId, ""] }
+      StackInstancesGroup:
+        - DeploymentTargets:
+            OrganizationalUnitIds: !Ref BaselineTargetOuIds
+          Regions: !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]
+
+  GuardrailScp:
+    Type: AWS::Organizations::Policy
+    Condition: ScpOn
+    Properties:
+      Name: !Sub ${NamePrefix}-guardrail
+      Description: Continuum changes in app accounts only through the provider stacks
+      Type: SERVICE_CONTROL_POLICY
+      TargetIds: !If [AttachScp, !Ref GuardrailOuIds, !Ref AWS::NoValue]
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          # The SCP names the stacks' roles and function exactly, so it never matches a customer's own. The baseline
+          # names its roles <name>-<region>, so each list below has one ARN per Region in Regions. For
+          # us-east-1,us-west-2, Fn::Join gives "us-east-1,arn:aws:iam::*:role/ContinuumProviderRole-us-west-2",
+          # Fn::Sub adds the first ARN's prefix, and Fn::Split makes the two ARNs. See the Regions parameter for
+          # how many fit.
+          - Sid: ContinuumChangesOnlyThroughTheProvider
+            Effect: Deny
+            Action:
+              - continuum:CreateEnvironment
+              - continuum:UpdateEnvironment
+              - continuum:DeleteEnvironment
+              - continuum:UpdateIntegration
+              - continuum:DeleteIntegration
+              - continuum:PutResourcePolicy
+              - continuum:CreateCollector
+              - continuum:DeleteCollector
+              - continuum:AssociateCollector
+              - continuum:DisassociateCollector
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Sub
+                    - "arn:aws:iam::*:role/ContinuumProviderRole-${P}"
+                    - P: !Join [",arn:aws:iam::*:role/ContinuumProviderRole-", !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]]
+          - Sid: IntegrationsOnlyThroughTheProviderOrGitHubConnector   # GitHub's console sign-in needs a person
+            Effect: Deny
+            Action: continuum:CreateIntegration
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Sub
+                    - "arn:aws:iam::*:role/ContinuumProviderRole-${P},arn:aws:iam::*:role/ContinuumGitHubConnector-${G}"
+                    - P: !Join [",arn:aws:iam::*:role/ContinuumProviderRole-", !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]]
+                      G: !Join [",arn:aws:iam::*:role/ContinuumGitHubConnector-", !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]]
+          # Only StackSets may create the exempt roles, change or delete them, or pass them, so nobody can make or
+          # borrow an exempt role by hand.
+          - Sid: ProtectTheProviderRole
+            Effect: Deny
+            Action:
+              - iam:CreateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePermissionsBoundary
+              - iam:DeleteRolePermissionsBoundary
+              - iam:UpdateRole
+              - iam:DeleteRole
+              - iam:PassRole
+            Resource: !Split
+              - ","
+              - !Sub
+                - "arn:aws:iam::*:role/ContinuumProviderRole-${P},arn:aws:iam::*:role/ContinuumGitHubConnector-${G}"
+                - P: !Join [",arn:aws:iam::*:role/ContinuumProviderRole-", !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]]
+                  G: !Join [",arn:aws:iam::*:role/ContinuumGitHubConnector-", !If [HasRegions, !Ref Regions, [!Ref AWS::Region]]]
+            Condition:
+              ArnNotLike: { aws:PrincipalArn: "arn:aws:iam::*:role/stacksets-exec-*" }
+          # The baseline's FunctionName; ":*" covers its versions and aliases. CreateFunction is denied too, so
+          # while the SCP is attached, only StackSets can make a function under this name.
+          - Sid: ProtectTheProviderFunction
+            Effect: Deny
+            Action:
+              - lambda:CreateFunction
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - lambda:DeleteFunction
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:PublishVersion
+              - lambda:CreateAlias
+              - lambda:UpdateAlias
+              - lambda:PutFunctionConcurrency
+              - lambda:CreateFunctionUrlConfig   # a function URL would be another way to send it events
+              - lambda:UpdateFunctionUrlConfig
+            Resource:
+              - "arn:aws:lambda:*:*:function:continuum-cfn-provider"
+              - "arn:aws:lambda:*:*:function:continuum-cfn-provider:*"
+            Condition:
+              ArnNotLike: { aws:PrincipalArn: "arn:aws:iam::*:role/stacksets-exec-*" }
+          # A hand-made event sent straight to the provider would create or delete Continuum resources
+          # outside any stack. Without a service role, CloudFormation invokes the provider with a session
+          # made from the deploying principal's credentials. When a service makes a call with those
+          # (a forward access session), IAM sets aws:CalledViaLast to that service; a direct call never has
+          # the key. AWS docs don't say custom-resource invokes made this way carry it; they did in our tests
+          # with this SCP attached (see tests/RESULTS.md). With a service role or StackSets the key is absent,
+          # so those roles are named instead.
+          - Sid: InvokeTheProviderOnlyThroughCloudFormation
+            Effect: Deny
+            Action: [lambda:InvokeFunction, lambda:InvokeAsync, lambda:InvokeFunctionUrl]
+            Resource:
+              - "arn:aws:lambda:*:*:function:continuum-cfn-provider"
+              - "arn:aws:lambda:*:*:function:continuum-cfn-provider:*"
+            Condition:
+              StringNotEquals: { aws:CalledViaLast: cloudformation.amazonaws.com }
+              ArnNotLike:
+                # Fn::Split of a joined string concatenates the two lists; the If avoids an empty ARN.
+                aws:PrincipalArn: !If
+                  - HasInvokerRoles
+                  - !Split [",", !Join [",", ["arn:aws:iam::*:role/stacksets-exec-*", !Join [",", !Ref ProviderInvokerRoleArns]]]]
+                  - ["arn:aws:iam::*:role/stacksets-exec-*"]
+          - Sid: NoSelfMadeStackSetsExecutionRoles
+            Effect: Deny
+            Action:
+              - iam:CreateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:PutRolePolicy
+              - iam:AttachRolePolicy
+              - iam:PutRolePermissionsBoundary
+            Resource:
+              - "arn:aws:iam::*:role/stacksets-exec-*"
+
+  SecurityHubDelegatedAdmin:
+    Type: AWS::SecurityHub::DelegatedAdmin
+    Condition: SecurityHubOn
+    Properties:
+      AdminAccountId: !Ref CentralSecurityAccountId
+
+Outputs:
+  ArtifactBucketName:
+    Value: !Ref ArtifactBucket
+    Description: Upload the Lambda zips here, under a new key for each build, and continuum-baseline.yaml (main Region only)
+  BaselineStackSetName:
+    Condition: BaselineOn
+    Value: !Ref BaselineStackSet
+  GuardrailScpId:
+    Condition: ScpOn
+    Value: !Ref GuardrailScp

@@ -1,0 +1,4 @@
+# Test-only tools; nothing here ships in the Lambda zips.
+boto3==1.45.2     # the version the provider zip bundles (common/build-lambdas.sh)
+pytest==9.2.0
+cfn-lint==1.63.0

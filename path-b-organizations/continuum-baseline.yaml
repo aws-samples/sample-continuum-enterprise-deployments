@@ -1,0 +1,437 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Continuum organization baseline, deployed to every account in target OUs by a
+  service-managed StackSet: the Continuum custom resource provider, a per-account code
+  bucket, the Security Hub exporter and the GitHub connector role, and optionally a read-only
+  role for the central security account, the account's collector and an IAM OIDC provider
+  for GitLab CI roles.
+
+Parameters:
+  ArtifactBucketPrefix:
+    Type: String
+    Description: >
+      Org-readable artifact buckets (aws:PrincipalOrgID) are named <prefix>-<region>, one per Region,
+      because Lambda reads its code only from a bucket in its own Region.
+  ProviderKey:
+    Type: String
+    Description: >
+      S3 key of the provider Lambda zip. Upload each build under a new key (for example with its hash
+      in the name): object version IDs differ between the Regions' buckets, so they can't be shared.
+  CentralSecurityAccountId:
+    Type: String
+    Default: ""
+    AllowedPattern: "([0-9]{12})?"
+    Description: Optional. Creates ContinuumCentralRead-<region> (direct API reads from this account). Leave empty to skip.
+  ExporterKey:
+    Type: String
+    Description: S3 key of the Continuum-to-Security-Hub exporter Lambda zip. Use a new key for each build, as for ProviderKey.
+  ExportSchedule:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often to export. Each run updates the same findings, so a shorter interval only adds API calls.
+
+  CreateCollector:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Create this account's Continuum collector (runtime context from this account). App stacks attach
+      it with AttachAccountCollector=true. Adds a service-linked AWS Config recorder. If the account
+      already has a collector (one per account and Region), it's used instead and never deleted by this stack.
+
+  # --- GitLab CI access (optional): an IAM OIDC provider that app stacks' CI roles trust
+  GitLabOidcIssuerUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "(https://[a-z0-9.-]+(/[A-Za-z0-9._~-]+)*)?"
+    ConstraintDescription: must be https://<host>[/<path>], with a lowercase host and no trailing slash (the GitLab instance URL)
+    Description: >
+      Optional. The GitLab instance that runs your CI jobs, for example https://gitlab.com. Creates the
+      account's IAM OIDC provider for it, or uses the one the account already has, so app stacks can create CI
+      roles (CiProjectPath). Its /.well-known/openid-configuration and JWKS must be reachable from AWS. Leave
+      empty for no CI access.
+  GitLabOidcAudience:
+    Type: String
+    Default: sts.amazonaws.com
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9:/._-]{0,254}"
+    Description: >
+      The aud that CI jobs request in their id_tokens, and that CI roles require. An existing provider for the
+      URL must already list it: the stack fails rather than change a provider it didn't create.
+  GitLabOidcThumbprints:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional. Only for an instance whose TLS certificate isn't from a CA that IAM trusts: the CA thumbprints
+      (40 hex characters each) for the issuer host and, if different, the JWKS host. Otherwise IAM checks the
+      certificate itself.
+
+Conditions:
+  CollectorOn: !Equals [!Ref CreateCollector, "true"]
+  OidcOn: !Not [!Equals [!Ref GitLabOidcIssuerUrl, ""]]
+  HasThumbprints: !Not [!Equals [!Join ["", !Ref GitLabOidcThumbprints], ""]]
+  HasCentralRead: !Not [!Equals [!Ref CentralSecurityAccountId, ""]]
+
+Resources:
+  ProviderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # The guardrail SCP exempts this exact name, for each Region. IAM names are account-wide, so the Region keeps
+      # each Region's stack instance from colliding with the others.
+      RoleName: !Sub ContinuumProviderRole-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ManageContinuumResources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - continuum:CreateIntegration
+                  - continuum:GetIntegration
+                  - continuum:UpdateIntegration
+                  - continuum:DeleteIntegration
+                  - continuum:CreateEnvironment
+                  - continuum:GetEnvironment
+                  - continuum:UpdateEnvironment
+                  - continuum:DeleteEnvironment
+                  - continuum:ListAssociatedCollectors
+                  - continuum:DisassociateCollector
+                Resource:
+                  - !Sub arn:${AWS::Partition}:continuum:${AWS::Region}:${AWS::AccountId}:integrations/*
+                  - !Sub arn:${AWS::Partition}:continuum:${AWS::Region}:${AWS::AccountId}:environments/*
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/continuum/integrations/*
+                Condition:
+                  StringEquals: { iam:PassedToService: continuum.amazonaws.com }
+              - Sid: Collectors
+                Effect: Allow
+                Action:
+                  - continuum:CreateCollector
+                  - continuum:GetCollector
+                  - continuum:DeleteCollector
+                  - continuum:AssociateCollector
+                  - continuum:DisassociateCollector
+                Resource:
+                  - !Sub arn:${AWS::Partition}:continuum:${AWS::Region}:${AWS::AccountId}:collectors/*
+                  - !Sub arn:${AWS::Partition}:continuum:${AWS::Region}:${AWS::AccountId}:environments/*
+              - Sid: ListCollectors   # to name the existing collector when the account already has one
+                Effect: Allow
+                Action: continuum:ListCollectors
+                Resource: "*"
+              - Sid: CollectorServiceLinkedResources   # CreateCollector uses the caller's permissions for these
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+                Condition:
+                  StringEquals: { iam:AWSServiceName: [collector.continuum.amazonaws.com, config.amazonaws.com] }
+              - Sid: CollectorConfigRecorder
+                Effect: Allow
+                Action:
+                  - config:PutServiceLinkedConfigurationRecorder
+                  - config:DeleteServiceLinkedConfigurationRecorder
+                  - config:DescribeConfigurationRecorders
+                  - config:DescribeConfigurationRecorderStatus
+                Resource: "*"   # the service-linked recorder's ARN ends in an ID that Config generates
+              - Sid: PassCollectorDataAccessRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/continuum/collectors/*
+                Condition:
+                  StringEquals: { iam:PassedToService: continuum.amazonaws.com }
+              - Sid: ReadContinuumIntegrationTokens
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:continuum/*
+              - Sid: TellARollbackFromAnUpdate   # an integration update during a rollback keeps the integration
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*/*
+
+  # Created before the function, and named by LoggingConfig, so retention is set even though the Collector
+  # custom resource can invoke the function while the stack is still being created.
+  ProviderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain   # the audit trail outlives the stack; the generated name can't block a redeploy
+    UpdateReplacePolicy: Retain
+    Properties:
+      RetentionInDays: 365   # a record of every change the stacks make to Continuum: keep a year for audit
+
+  ProviderFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: continuum-cfn-provider   # the guardrail SCP protects exactly this name; one per account and Region
+      Description: CloudFormation custom resource provider for AWS Continuum
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt ProviderRole.Arn
+      LoggingConfig: { LogGroup: !Ref ProviderLogGroup }
+      Timeout: 300
+      MemorySize: 256
+      Code:
+        S3Bucket: !Sub ${ArtifactBucketPrefix}-${AWS::Region}
+        S3Key: !Ref ProviderKey
+
+  CentralReadRole:
+    Type: AWS::IAM::Role
+    Condition: HasCentralRead
+    Properties:
+      RoleName: !Sub ContinuumCentralRead-${AWS::Region}
+      Description: Read-only Continuum access for the central security account
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${CentralSecurityAccountId}:root" }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadContinuumAndRegistry
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - continuum:ListEnvironments
+                  - continuum:GetEnvironment
+                  - continuum:ListCodeIssues
+                  - continuum:GetCodeIssue
+                  - continuum:ListCodeIssueArtifacts
+                  - continuum:GetCodeIssueArtifact
+                  - continuum:ListCodeFindings
+                  - continuum:GetCodeFinding
+                  - continuum:ListCodeScans
+                  - continuum:GetCodeScan
+                # Every environment, because that's the central team's job; ListEnvironments can't be scoped to some.
+                # The Region condition keeps each Region's role to its own Region, as its name says.
+                Resource: "*"
+                Condition:
+                  StringEquals: { aws:RequestedRegion: !Ref AWS::Region }
+              - Effect: Allow
+                Action: [ssm:GetParametersByPath, ssm:GetParameter]
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/registry*
+
+  # The GitHub console sign-in can't run through a stack. A person switches to this role to connect
+  # GitHub. Its policy allows only that, and the guardrail SCP exempts it from the CreateIntegration deny.
+  GitHubConnectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ContinuumGitHubConnector-${AWS::Region}   # the guardrail SCP exempts this name from its CreateIntegration deny
+      Description: Connect GitHub to Continuum in the console (the only manual integration step)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ConnectGitHub
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - continuum:StartIntegrationAuthorization
+                  - continuum:CreateIntegration
+                  - continuum:GetIntegration
+                  - continuum:ListIntegrations
+                # StartIntegrationAuthorization has no resource type, and the new integration has no ARN yet.
+                # The guardrail SCP stops anyone but StackSets changing this role.
+                Resource: "*"
+
+  CodeBucket:
+    Type: AWS::S3::Bucket
+    # Kept when an account leaves the target OUs: it holds code and patches, and a non-empty bucket
+    # would fail the stack deletion. Delete it by hand before the account rejoins (the name is fixed).
+    # If the stack's first create rolls back, the bucket is deleted, so a retry isn't blocked by the fixed name.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub continuum-code-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  ExporterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ContinuumSecurityHubExporter-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ExportContinuumIssues
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - continuum:ListEnvironments
+                  - continuum:ListCodeIssues
+                  - continuum:GetCodeIssue
+                  - continuum:GetCodeFinding
+                Resource: "*"   # it exports every environment in the account and Region; ListEnvironments can't be scoped
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/registry*
+              - Effect: Allow
+                Action: securityhub:BatchImportFindings
+                Resource: !Sub arn:${AWS::Partition}:securityhub:${AWS::Region}:${AWS::AccountId}:product/${AWS::AccountId}/default
+              - Sid: FindStaleFindingsToArchive
+                Effect: Allow
+                Action: securityhub:GetFindings
+                Resource: !Sub arn:${AWS::Partition}:securityhub:${AWS::Region}:${AWS::AccountId}:hub/default
+              - Sid: IncrementalExportWatermark
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/exporter/watermark
+
+  # The exporter stores the last export time here and overwrites it on every run. CloudFormation creates
+  # it so that deleting the stack removes it. Changing this resource resets the value, which only causes one
+  # full export.
+  ExporterWatermark:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /continuum/exporter/watermark
+      Type: String
+      Value: "1970-01-01T00:00:00Z"
+      Description: Continuum issues updated after this time are exported on the next run
+
+  ExporterLogGroup:   # run logs, not an audit trail: deleted with the stack
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 90
+
+  ExporterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: continuum-securityhub-exporter
+      Description: Exports Continuum issues (with app registry team/app) to this account's Security Hub
+      Runtime: python3.12
+      Handler: continuum_to_securityhub.handler
+      Role: !GetAtt ExporterRole.Arn
+      LoggingConfig: { LogGroup: !Ref ExporterLogGroup }
+      Timeout: 900
+      MemorySize: 512
+      Code:
+        S3Bucket: !Sub ${ArtifactBucketPrefix}-${AWS::Region}
+        S3Key: !Ref ExporterKey
+
+  ExporterSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Periodic Continuum to Security Hub export
+      ScheduleExpression: !Ref ExportSchedule
+      Targets:
+        - Id: exporter
+          Arn: !GetAtt ExporterFunction.Arn
+
+  ExporterInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ExporterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ExporterSchedule.Arn
+
+  Collector:
+    Type: Custom::ContinuumCollector
+    Condition: CollectorOn
+    Properties:
+      ServiceToken: !GetAtt ProviderFunction.Arn
+
+  # A policy of its own, so CloudFormation creates the provider after it and deletes the provider before it.
+  # Any oidc-provider, not just this URL's: after a URL change, the old provider is deleted in the cleanup
+  # phase, when the role would already list only the new URL. The owner tag conditions back up the handler's
+  # own check: the function can change or delete only a provider tagged with this stack's ID.
+  GitLabOidcProviderPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: OidcOn
+    Properties:
+      RoleName: !Ref ProviderRole
+      PolicyName: ManageGitLabOidcProvider
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: iam:GetOpenIDConnectProvider
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/*
+          - Effect: Allow
+            Action:
+              - iam:CreateOpenIDConnectProvider
+              - iam:TagOpenIDConnectProvider   # CreateOpenIDConnectProvider with Tags (the owner tag)
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/*
+            Condition:
+              StringEquals: { "aws:RequestTag/continuum-stack-id": !Ref AWS::StackId }
+          - Effect: Allow
+            Action:
+              - iam:DeleteOpenIDConnectProvider
+              - iam:AddClientIDToOpenIDConnectProvider
+              - iam:UpdateOpenIDConnectProviderThumbprint
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/*
+            Condition:
+              StringEquals: { "aws:ResourceTag/continuum-stack-id": !Ref AWS::StackId }
+
+  # IAM OIDC providers are account-wide, one per URL. A custom resource, not AWS::IAM::OIDCProvider, so that a
+  # stack in a second Region, or an account that already has a provider for the URL, uses the existing one
+  # instead of failing, and never changes or deletes it (as for the collector).
+  GitLabOidcProvider:
+    Type: Custom::ContinuumGitLabOidcProvider
+    Condition: OidcOn
+    DependsOn: GitLabOidcProviderPolicy
+    Properties:
+      ServiceToken: !GetAtt ProviderFunction.Arn
+      Url: !Ref GitLabOidcIssuerUrl
+      Audience: !Ref GitLabOidcAudience
+      Thumbprints: !If [HasThumbprints, !Ref GitLabOidcThumbprints, !Ref AWS::NoValue]
+
+Outputs:
+  ServiceToken:
+    Value: !GetAtt ProviderFunction.Arn
+    Export: { Name: ContinuumProvider-ServiceToken }
+  GitHubConnectorRoleArn:
+    Value: !GetAtt GitHubConnectorRole.Arn
+  CodeBucketName:
+    Value: !Ref CodeBucket
+    Export: { Name: ContinuumBaseline-CodeBucket }
+  CollectorArn:
+    Condition: CollectorOn
+    Value: !GetAtt Collector.Arn
+    Export: { Name: ContinuumCollector-Arn }
+  # App stacks import these to build CI roles.
+  CiOidcProviderArn:
+    Condition: OidcOn
+    Value: !GetAtt GitLabOidcProvider.Arn
+    Export: { Name: ContinuumGitLabOidc-ProviderArn }
+  CiOidcIssuer:
+    Condition: OidcOn
+    Description: The issuer without https://, the prefix of the IAM condition keys (<issuer>:sub, <issuer>:aud)
+    Value: !Select [1, !Split ["https://", !Ref GitLabOidcIssuerUrl]]
+    Export: { Name: ContinuumGitLabOidc-Issuer }
+  CiOidcAudience:
+    Condition: OidcOn
+    Value: !Ref GitLabOidcAudience
+    Export: { Name: ContinuumGitLabOidc-Audience }

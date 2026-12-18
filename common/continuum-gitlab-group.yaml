@@ -1,0 +1,54 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  One GROUP-scoped Continuum GitLab integration, shared by the app stacks of a team or an account.
+  App stacks use it with SourceType=REPOSITORY and RepositoryIntegrationId, so they don't each create
+  a PROJECT integration (accounts have a quota on integrations: see the AWS Continuum quotas page in the
+  AWS Continuum User Guide). Requires the Continuum provider
+  (standalone stack or continuum-baseline StackSet) in the same account and Region.
+
+Parameters:
+  Name:
+    Type: String
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+    Description: Integration name, for example gitlab-<group>.
+  GroupPath:
+    Type: String
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+    Description: >
+      Full path of the GitLab group (can be a subgroup, such as acme/platform). Every project an app
+      stack names with this integration must be under it.
+  InstanceUrl:
+    Type: String
+    Default: https://gitlab.com
+    AllowedPattern: "https://\\S+"
+    Description: The GitLab instance; set it for self-managed GitLab.
+  AccessTokenSecretArn:
+    Type: String
+    AllowedPattern: "arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:continuum/.+"
+    ConstraintDescription: must be the ARN of a Secrets Manager secret whose name starts with continuum/
+    Description: >
+      Secrets Manager secret (name starting continuum/) holding a GitLab token for this integration only:
+      a group access token (Maintainer) or, on gitlab.com's free tier, a personal access token, with
+      scopes api (+ self_rotate). Give Continuum its own token: after a rotation, your copy stops working.
+
+Resources:
+  Integration:
+    Type: Custom::ContinuumIntegration
+    Properties:
+      ServiceToken: !ImportValue ContinuumProvider-ServiceToken
+      Provider: GITLAB
+      Name: !Ref Name
+      InstanceUrl: !Ref InstanceUrl
+      TargetType: GROUP
+      TargetPath: !Ref GroupPath
+      AccessTokenSecretArn: !Ref AccessTokenSecretArn
+
+Outputs:
+  IntegrationId:
+    Description: Pass to continuum-app.yaml as RepositoryIntegrationId, with SourceType=REPOSITORY
+    Value: !GetAtt Integration.Id
+  IntegrationArn:
+    Value: !GetAtt Integration.Arn

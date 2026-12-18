@@ -1,0 +1,4 @@
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+The provider Lambda zip built by common/build-lambdas.sh bundles third-party software.
+See THIRD-PARTY-LICENSES for their licenses.

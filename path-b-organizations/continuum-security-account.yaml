@@ -1,0 +1,17 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Deploy in the central security account (the Security Hub delegated administrator) after
+  continuum-org-setup.yaml: automatically turn on Security Hub, without default standards, for
+  new accounts in the organization, so their Continuum findings reach this account.
+  Existing accounts: add once with aws securityhub create-members --account-details AccountId=<id>.
+
+Resources:
+  OrganizationConfiguration:
+    Type: AWS::SecurityHub::OrganizationConfiguration
+    Properties:
+      AutoEnable: true
+      AutoEnableStandards: NONE
+      ConfigurationType: LOCAL

@@ -1,0 +1,109 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Optional (standalone path): scheduled export of this account's Continuum issues to its own
+  Security Hub, tagged with team/app from the /continuum/registry entries.
+
+Parameters:
+  CodeBucket:
+    Type: String
+    Description: Bucket holding continuum-exporter.zip (built by common/build-lambdas.sh).
+  CodeKey:
+    Type: String
+  CodeObjectVersion:
+    Type: String
+    Default: ""
+    Description: Optional. S3 version ID of the zip. Pass a new one after re-uploading to the same key, or the function code won't update.
+  ExportSchedule:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often to export. Each run updates the same findings, so a shorter interval only adds API calls.
+
+Conditions:
+  HasCodeVersion: !Not [!Equals [!Ref CodeObjectVersion, ""]]
+
+Resources:
+  ExporterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ContinuumSecurityHubExporter-${AWS::Region}   # IAM names are account-wide: one role per Region
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ExportContinuumIssues
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [continuum:ListEnvironments, continuum:ListCodeIssues, continuum:GetCodeIssue, continuum:GetCodeFinding]
+                Resource: "*"   # it exports every environment in the account and Region; ListEnvironments can't be scoped
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/registry*
+              - Effect: Allow
+                Action: securityhub:BatchImportFindings
+                Resource: !Sub arn:${AWS::Partition}:securityhub:${AWS::Region}:${AWS::AccountId}:product/${AWS::AccountId}/default
+              - Sid: FindStaleFindingsToArchive
+                Effect: Allow
+                Action: securityhub:GetFindings
+                Resource: !Sub arn:${AWS::Partition}:securityhub:${AWS::Region}:${AWS::AccountId}:hub/default
+              - Sid: IncrementalExportWatermark
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/exporter/watermark
+
+  # The exporter stores the last export time here and overwrites it on every run. CloudFormation creates
+  # it so that deleting the stack removes it. Changing this resource resets the value, which only causes one
+  # full export.
+  ExporterWatermark:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /continuum/exporter/watermark
+      Type: String
+      Value: "1970-01-01T00:00:00Z"
+      Description: Continuum issues updated after this time are exported on the next run
+
+  ExporterLogGroup:   # run logs, not an audit trail: deleted with the stack
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 90
+
+  ExporterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: continuum-securityhub-exporter
+      Runtime: python3.12
+      Handler: continuum_to_securityhub.handler
+      Role: !GetAtt ExporterRole.Arn
+      LoggingConfig: { LogGroup: !Ref ExporterLogGroup }
+      Timeout: 900
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !If [HasCodeVersion, !Ref CodeObjectVersion, !Ref AWS::NoValue]
+
+  ExporterSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: !Ref ExportSchedule
+      Targets:
+        - { Id: exporter, Arn: !GetAtt ExporterFunction.Arn }
+
+  ExporterInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ExporterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ExporterSchedule.Arn

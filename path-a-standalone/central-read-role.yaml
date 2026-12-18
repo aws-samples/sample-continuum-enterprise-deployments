@@ -1,0 +1,53 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Optional (standalone path): read-only Continuum role that a central security account can assume.
+  Same permissions as ContinuumCentralRead in the organization baseline.
+
+Parameters:
+  CentralSecurityAccountId:
+    Type: String
+    AllowedPattern: "[0-9]{12}"
+
+Resources:
+  CentralReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ContinuumCentralRead-${AWS::Region}   # IAM names are account-wide: one role per Region
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${CentralSecurityAccountId}:root" }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadContinuumAndRegistry
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - continuum:ListEnvironments
+                  - continuum:GetEnvironment
+                  - continuum:ListCodeIssues
+                  - continuum:GetCodeIssue
+                  - continuum:ListCodeIssueArtifacts
+                  - continuum:GetCodeIssueArtifact
+                  - continuum:ListCodeFindings
+                  - continuum:GetCodeFinding
+                  - continuum:ListCodeScans
+                  - continuum:GetCodeScan
+                # Every environment, because that's the central team's job; ListEnvironments can't be scoped to some.
+                # The Region condition keeps each Region's role to its own Region, as its name says.
+                Resource: "*"
+                Condition:
+                  StringEquals: { aws:RequestedRegion: !Ref AWS::Region }
+              - Effect: Allow
+                Action: [ssm:GetParametersByPath, ssm:GetParameter]
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/continuum/registry*
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt CentralReadRole.Arn

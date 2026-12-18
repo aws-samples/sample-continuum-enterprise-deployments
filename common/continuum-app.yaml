@@ -1,0 +1,420 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  One application on AWS Continuum: a code environment (from S3, from a GitHub or GitLab repository
+  through an existing integration, or from a GitLab project with its integration created here), an app owner role that can only reach this
+  environment, an optional GitLab CI role that can scan it, and an app registry entry used to map central findings to teams.
+  Requires the Continuum provider (standalone stack or continuum-baseline StackSet) in the same
+  account and Region.
+
+Parameters:
+  AppName:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{1,31}"
+    Description: >
+      Short app name, up to 32 characters. Role names add the Region (<app>-continuum-owner-<region>),
+      so the same app can have a stack in several Regions, and must stay within 64 characters.
+  Team:
+    Type: String
+    AllowedPattern: "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    Description: Team name (letters, digits, . _ -), written to the app registry.
+  OwnerEmail:
+    Type: String
+    AllowedPattern: "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+"
+    Description: Owner email, written to the app registry.
+  AppOwnerPrincipalArn:
+    Type: String
+    Description: IAM principal (role or account root) allowed to assume the app owner role.
+  SourceType:
+    Type: String
+    AllowedValues: [S3, REPOSITORY, GITLAB]
+    Default: S3
+    Description: >
+      S3 = code zip in an S3 bucket; REPOSITORY = repository through an existing integration
+      (GitHub, or a shared GitLab integration); GITLAB = create a GitLab integration for this app.
+  # --- S3 sources
+  CodeBucket:
+    Type: String
+    Default: ""
+    Description: "S3 only: bucket holding the app's code zip under CodePrefix."
+  CodePrefix:
+    Type: String
+    Default: ""
+    Description: "S3 only: leave empty for <AppName>/code/."
+  # --- Repository sources (REPOSITORY and GITLAB)
+  RepositoryIntegrationId:
+    Type: String
+    Default: ""
+    Description: "REPOSITORY only: ID of an existing GitHub or GitLab integration in this account."
+  Repository:
+    Type: String
+    Default: ""
+    Description: >
+      REPOSITORY and GITLAB: the repository path. GitHub: owner/repository. GitLab: the project's full path,
+      which can be nested (group/subgroup/project).
+    AllowedPattern: "([a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)+)?"   # two or more segments, as CreateEnvironment accepts
+  DefaultBranch:
+    Type: String
+    Default: main
+  # --- GitLab integration (GITLAB only)
+  GitLabTokenSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:continuum/.+)?"
+    ConstraintDescription: must be the ARN of a Secrets Manager secret whose name starts with continuum/
+    Description: >
+      GITLAB only: Secrets Manager secret (name starting continuum/) holding a GitLab token with
+      scopes api (+ self_rotate). Use a token only for this integration: Continuum rotates it.
+      Any app stack in the account can name any continuum/ secret: the account is the isolation boundary.
+  GitLabInstanceUrl:
+    Type: String
+    Default: https://gitlab.com
+  # --- Operating policy
+  ScanFrequency:
+    Type: String
+    Default: PT0H
+    AllowedValues: [PT0H, P1D, P2D, P7D]
+  PatchCreationPolicy:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  AttachAccountCollector:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: >
+      Attach this account's collector (runtime context) to the environment. Requires the provider or
+      baseline stack to be deployed with CreateCollector=true (it exports ContinuumCollector-Arn).
+  # --- GitLab CI access (optional)
+  CiProjectPath:
+    Type: String
+    Default: ""
+    MaxLength: 128   # with CiRefs and a typical issuer URL, keeps the trust policy under IAM's 2,048-character limit
+    AllowedPattern: "([A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)+)?"
+    ConstraintDescription: must be a GitLab project's full path (group/project or group/subgroup/project), with no wildcards
+    Description: >
+      Optional. The GitLab project whose CI jobs may scan this environment, for example group/subgroup/project.
+      Creates the role <app>-continuum-ci-<region>, which those jobs assume with their OIDC id_token. Requires the
+      provider or baseline stack to be deployed with GitLabOidcIssuerUrl (it exports ContinuumGitLabOidc-*).
+  CiRefs:
+    Type: String
+    Default: ""
+    MaxLength: 128
+    AllowedPattern: "([A-Za-z0-9][A-Za-z0-9._/-]*(,[A-Za-z0-9][A-Za-z0-9._/-]*){0,4})?"
+    ConstraintDescription: must be one to five branch names separated by commas, with no wildcards or spaces
+    Description: >
+      With CiProjectPath: the branches (up to five, comma-separated, for example main) whose jobs may assume the
+      CI role. Usually just DefaultBranch: a scan always covers the environment's branch, whichever job starts it.
+
+Conditions:
+  AttachCollector: !Equals [!Ref AttachAccountCollector, "true"]
+  IsS3: !Equals [!Ref SourceType, S3]
+  IsExistingIntegration: !Equals [!Ref SourceType, REPOSITORY]
+  IsGitLab: !Equals [!Ref SourceType, GITLAB]
+  IsRepository: !Or [!Condition IsExistingIntegration, !Condition IsGitLab]
+  DefaultPrefix: !Equals [!Ref CodePrefix, ""]
+  HasCi: !Not [!Equals [!Ref CiProjectPath, ""]]
+
+Rules:
+  S3NeedsBucket:
+    RuleCondition: !Equals [!Ref SourceType, S3]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CodeBucket, ""]]
+        AssertDescription: SourceType S3 requires CodeBucket.
+  RepositoryNeedsIntegration:
+    RuleCondition: !Equals [!Ref SourceType, REPOSITORY]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref RepositoryIntegrationId, ""]]
+        AssertDescription: SourceType REPOSITORY requires RepositoryIntegrationId.
+      - Assert: !Not [!Equals [!Ref Repository, ""]]
+        AssertDescription: SourceType REPOSITORY requires Repository (owner/repo, or a GitLab project path).
+  GitLabNeedsProjectAndToken:
+    RuleCondition: !Equals [!Ref SourceType, GITLAB]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref Repository, ""]]
+        AssertDescription: SourceType GITLAB requires Repository (the project path, for example group/subgroup/project).
+      - Assert: !Not [!Equals [!Ref GitLabTokenSecretArn, ""]]
+        AssertDescription: SourceType GITLAB requires GitLabTokenSecretArn.
+  CiProjectNeedsRefs:
+    RuleCondition: !Not [!Equals [!Ref CiProjectPath, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CiRefs, ""]]
+        AssertDescription: CiProjectPath requires CiRefs (the branches whose jobs may assume the CI role).
+  CiRefsNeedProject:
+    RuleCondition: !Not [!Equals [!Ref CiRefs, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CiProjectPath, ""]]
+        AssertDescription: CiRefs requires CiProjectPath.
+
+Resources:
+  # ---------- S3 source only ----------
+  IntegrationRole:
+    Type: AWS::IAM::Role
+    Condition: IsS3
+    Metadata:
+      cfn-lint:
+        config:
+          # W1031 checks the ARN with CodeBucket's empty default, but this role exists only for
+          # SourceType=S3, and the S3NeedsBucket rule requires CodeBucket then.
+          ignore_checks: [W1031]
+    Properties:
+      Path: /continuum/integrations/   # no RoleName: IAM names are account-wide, so a fixed one breaks a second Region
+      Description: !Sub Continuum reads ${AppName}'s code prefix only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: continuum.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Select [2, !Split ["/", !Ref AWS::StackId]]
+      Policies:
+        - PolicyName: ReadOwnPrefixOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Continuum rejects an integration whose role has prefix-conditioned ListBucket.
+              - Sid: ListBucketRequiredByContinuum
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${CodeBucket}
+              - Sid: ReadOwnCodeAndContext
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:s3:::${CodeBucket}/${Prefix}*
+                    - Prefix: !If [DefaultPrefix, !Sub "${AppName}/code/", !Ref CodePrefix]
+                  - !Sub arn:${AWS::Partition}:s3:::${CodeBucket}/${AppName}/context/*
+
+  Integration:
+    Type: Custom::ContinuumIntegration
+    Condition: IsS3
+    Properties:
+      ServiceToken: !ImportValue ContinuumProvider-ServiceToken
+      Name: !Sub ${AppName}-integration
+      Bucket: !Ref CodeBucket
+      RoleArn: !GetAtt IntegrationRole.Arn
+      ExternalId: !Select [2, !Split ["/", !Ref AWS::StackId]]
+
+  # ---------- GitLab source only ----------
+  GitLabIntegration:
+    Type: Custom::ContinuumIntegration
+    Condition: IsGitLab
+    Properties:
+      ServiceToken: !ImportValue ContinuumProvider-ServiceToken
+      Provider: GITLAB
+      Name: !Sub ${AppName}-gitlab
+      InstanceUrl: !Ref GitLabInstanceUrl
+      TargetType: PROJECT
+      TargetPath: !Ref Repository
+      AccessTokenSecretArn: !Ref GitLabTokenSecretArn
+
+  # ---------- Environment (any source) ----------
+  Environment:
+    Type: Custom::ContinuumEnvironment
+    Properties:
+      ServiceToken: !ImportValue ContinuumProvider-ServiceToken
+      Name: !Sub ${AppName}-env
+      ScanFrequency: !Ref ScanFrequency
+      PatchCreationPolicy: !Ref PatchCreationPolicy
+      S3Sources: !If
+        - IsS3
+        - - IntegrationId: !GetAtt Integration.Id
+            CodePrefix: !If [DefaultPrefix, !Sub "${AppName}/code/", !Ref CodePrefix]
+            ContextPrefix: !Sub ${AppName}/context/
+        - !Ref AWS::NoValue
+      RepositorySources: !If
+        - IsRepository
+        - - IntegrationId: !If [IsGitLab, !GetAtt GitLabIntegration.Id, !Ref RepositoryIntegrationId]
+            Repository: !Ref Repository
+            DefaultBranch: !Ref DefaultBranch
+        - !Ref AWS::NoValue
+
+  # Runtime context: Continuum assumes this role, for this environment only, to read the account collector's data.
+  CollectorDataAccessRole:
+    Type: AWS::IAM::Role
+    Condition: AttachCollector
+    Properties:
+      Path: /continuum/collectors/   # no RoleName, as for IntegrationRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: continuum.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !GetAtt Environment.Arn }
+      Policies:
+        - PolicyName: ReadAccountCollector
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: continuum:GetCollectorDataAccessAuthorization
+                Resource: !ImportValue ContinuumCollector-Arn
+
+  CollectorAssociation:
+    Type: Custom::ContinuumCollectorAssociation
+    Condition: AttachCollector
+    Properties:
+      ServiceToken: !ImportValue ContinuumProvider-ServiceToken
+      EnvironmentId: !GetAtt Environment.Id
+      CollectorArn: !ImportValue ContinuumCollector-Arn
+      DataAccessRoleArn: !GetAtt CollectorDataAccessRole.Arn
+
+  # Patch delivery is scoped to this app's own environment. It's a separate policy so it can
+  # reference Environment.Id (the role itself must exist before the integration and environment).
+  IntegrationPatchesPolicy:
+    Type: AWS::IAM::Policy
+    Condition: IsS3
+    Properties:
+      PolicyName: DeliverOwnPatches
+      Roles: [!Ref IntegrationRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DeliverContinuumPatchesForThisEnvironment
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject, s3:GetObjectVersion]
+            Resource: !Sub arn:${AWS::Partition}:s3:::${CodeBucket}/continuum-patches/${Environment.Id}/*
+
+  AppOwnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-continuum-owner-${AWS::Region}   # IAM names are account-wide: the Region keeps them unique
+      Description: !Sub Read and scan ${AppName}'s Continuum environment only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref AppOwnerPrincipalArn }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OwnEnvironmentOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: OwnEnvironment
+                Effect: Allow
+                Action:
+                  - continuum:GetEnvironment
+                  - continuum:ListCodeIssues
+                  - continuum:GetCodeIssue
+                  - continuum:ListCodeIssueArtifacts
+                  - continuum:GetCodeIssueArtifact
+                  - continuum:ListCodeFindings
+                  - continuum:GetCodeFinding
+                  - continuum:ListCodeScans
+                  - continuum:GetCodeScan
+                  - continuum:CreateCodeScan
+                Resource:
+                  - !GetAtt Environment.Arn
+                  - !Sub "${Environment.Arn}/*"
+              - !If
+                - IsS3
+                - Sid: OwnPatches
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub arn:${AWS::Partition}:s3:::${CodeBucket}/continuum-patches/${Environment.Id}/*
+                - !Ref AWS::NoValue
+
+  # GitLab CI jobs assume this role with their OIDC id_token (AssumeRoleWithWebIdentity). It trusts only
+  # tokens for CiProjectPath on the CiRefs branches, and can only scan and read this environment.
+  CiRole:
+    Type: AWS::IAM::Role
+    Condition: HasCi
+    Properties:
+      RoleName: !Sub ${AppName}-continuum-ci-${AWS::Region}
+      Description: !Sub GitLab CI for ${CiProjectPath} scans ${AppName}'s Continuum environment
+      MaxSessionDuration: 3600
+      # A JSON string, because the condition keys start with the issuer (<issuer>:sub), and YAML keys
+      # can't be intrinsics. Templates can't loop over CiRefs, so it's repeated five times and the first
+      # five entries are used: with at most five refs, they include every ref, and repeated values in
+      # StringEquals are harmless. StringEquals, never StringLike, so a ref can't match more than itself.
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Principal": { "Federated": "${Provider}" },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "${Issuer}:aud": "${Audience}",
+                  "${Issuer}:sub": [
+                    "project_path:${CiProjectPath}:ref_type:branch:ref:${R0}",
+                    "project_path:${CiProjectPath}:ref_type:branch:ref:${R1}",
+                    "project_path:${CiProjectPath}:ref_type:branch:ref:${R2}",
+                    "project_path:${CiProjectPath}:ref_type:branch:ref:${R3}",
+                    "project_path:${CiProjectPath}:ref_type:branch:ref:${R4}"
+                  ]
+                }
+              }
+            }]
+          }
+        - Provider: !ImportValue ContinuumGitLabOidc-ProviderArn
+          Issuer: !ImportValue ContinuumGitLabOidc-Issuer
+          Audience: !ImportValue ContinuumGitLabOidc-Audience
+          R0: !Select [0, !Split [",", !Sub "${CiRefs},${CiRefs},${CiRefs},${CiRefs},${CiRefs}"]]
+          R1: !Select [1, !Split [",", !Sub "${CiRefs},${CiRefs},${CiRefs},${CiRefs},${CiRefs}"]]
+          R2: !Select [2, !Split [",", !Sub "${CiRefs},${CiRefs},${CiRefs},${CiRefs},${CiRefs}"]]
+          R3: !Select [3, !Split [",", !Sub "${CiRefs},${CiRefs},${CiRefs},${CiRefs},${CiRefs}"]]
+          R4: !Select [4, !Split [",", !Sub "${CiRefs},${CiRefs},${CiRefs},${CiRefs},${CiRefs}"]]
+      Policies:
+        - PolicyName: ScanOwnEnvironmentOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ScanAndReadOwnEnvironment
+                Effect: Allow
+                Action:
+                  - continuum:CreateCodeScan
+                  - continuum:GetCodeScan
+                  - continuum:ListCodeScans
+                  - continuum:ListCodeIssues
+                  - continuum:GetCodeIssue
+                  - continuum:ListCodeIssueArtifacts
+                  - continuum:GetCodeIssueArtifact
+                  - continuum:ListCodeFindings
+                  - continuum:GetCodeFinding
+                Resource:
+                  - !GetAtt Environment.Arn
+                  - !Sub "${Environment.Arn}/*"
+
+  RegistryEntry:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /continuum/registry/${Environment.Id}
+      Type: String
+      Description: Continuum app registry entry, read by the exporter and the central security account
+      Value: !Sub
+        - '{"environmentId":"${Environment.Id}","app":"${AppName}","team":"${Team}","owner":"${OwnerEmail}","source":"${Src}","stack":"${AWS::StackName}"}'
+        - Src: !If
+            - IsS3
+            - !Sub
+              - "s3://${CodeBucket}/${Prefix}"
+              - Prefix: !If [DefaultPrefix, !Sub "${AppName}/code/", !Ref CodePrefix]
+            - !Sub "repo:${Repository}@${DefaultBranch}"
+
+Outputs:
+  EnvironmentId:
+    Value: !GetAtt Environment.Id
+  EnvironmentArn:
+    Value: !GetAtt Environment.Arn
+  IntegrationId:
+    Value: !If [IsS3, !GetAtt Integration.Id, !If [IsGitLab, !GetAtt GitLabIntegration.Id, !Ref RepositoryIntegrationId]]
+  AppOwnerRoleArn:
+    Value: !GetAtt AppOwnerRole.Arn
+  CiRoleArn:
+    Condition: HasCi
+    Description: Set this as AWS_ROLE_ARN in the GitLab project's CI
+    Value: !GetAtt CiRole.Arn
+  ConsoleUrl:
+    Description: Direct link for the app owner (the Environments list is empty without ListEnvironments)
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/continuum/environments/${Environment.Id}?region=${AWS::Region}
